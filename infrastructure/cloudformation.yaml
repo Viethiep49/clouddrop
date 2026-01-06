@@ -1,0 +1,402 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudDrop - File Sharing Service Infrastructure
+
+Parameters:
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues:
+      - production
+      - staging
+    Description: Environment name
+
+  BucketName:
+    Type: String
+    Default: clouddrop-files
+    Description: S3 bucket name for file storage
+
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Custom domain name (optional)
+
+Resources:
+  # S3 Bucket for file storage
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${BucketName}-${Environment}'
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+              - HEAD
+            AllowedOrigins:
+              - '*'
+            MaxAge: 3600
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: DeleteExpiredFiles
+            Status: Enabled
+            ExpirationInDays: 30
+            Prefix: uploads/
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Project
+          Value: CloudDrop
+        - Key: Environment
+          Value: !Ref Environment
+
+  # S3 Bucket for static frontend hosting
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${BucketName}-frontend-${Environment}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: index.html
+      Tags:
+        - Key: Project
+          Value: CloudDrop
+        - Key: Environment
+          Value: !Ref Environment
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub 'arn:aws:s3:::${FrontendBucket}/*'
+
+  # DynamoDB Table
+  FilesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'clouddrop-files-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: file_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: expire_date
+          AttributeType: S
+        - AttributeName: short_code
+          AttributeType: S
+      KeySchema:
+        - AttributeName: file_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: expire-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: expire_date
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: shortcode-index
+          KeySchema:
+            - AttributeName: short_code
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: CloudDrop
+        - Key: Environment
+          Value: !Ref Environment
+
+  # CloudFront Origin Access Control (for S3)
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub 'CloudDrop-OAC-${Environment}'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # CloudFront Distribution
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub 'CloudDrop ${Environment} Distribution'
+        DefaultRootObject: index.html
+        Origins:
+          - Id: FrontendOrigin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+            OriginAccessControlId: !Ref CloudFrontOAC
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized
+          OriginRequestPolicyId: 88a5eaf4-2fd4-4709-b370-b4c650ea3fcf  # CORS-S3Origin
+          Compress: true
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        PriceClass: PriceClass_100
+        HttpVersion: http2
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+      Tags:
+        - Key: Project
+          Value: CloudDrop
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Update Frontend Bucket Policy for CloudFront OAC
+  FrontendBucketPolicyForCloudFront:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: 's3:GetObject'
+            Resource: !Sub 'arn:aws:s3:::${FrontendBucket}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}'
+
+  # IAM Role for Lambda
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'CloudDropLambdaRole-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CloudDropLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:DeleteObject'
+                  - 's3:ListBucket'
+                Resource:
+                  - !Sub 'arn:aws:s3:::${FilesBucket}'
+                  - !Sub 'arn:aws:s3:::${FilesBucket}/*'
+              - Effect: Allow
+                Action:
+                  - 'dynamodb:Query'
+                  - 'dynamodb:Scan'
+                  - 'dynamodb:GetItem'
+                  - 'dynamodb:UpdateItem'
+                  - 'dynamodb:DeleteItem'
+                Resource:
+                  - !GetAtt FilesTable.Arn
+                  - !Sub '${FilesTable.Arn}/index/*'
+      Tags:
+        - Key: Project
+          Value: CloudDrop
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Cleanup Lambda Function
+  CleanupLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'CloudDropCleanup-${Environment}'
+      Runtime: python3.11
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref FilesBucket
+          DYNAMODB_TABLE: !Ref FilesTable
+      Code:
+        ZipFile: |
+          import boto3
+          import os
+          from datetime import datetime, timezone
+
+          def lambda_handler(event, context):
+              s3 = boto3.client('s3')
+              dynamodb = boto3.resource('dynamodb')
+
+              bucket = os.environ['S3_BUCKET']
+              table_name = os.environ['DYNAMODB_TABLE']
+              table = dynamodb.Table(table_name)
+
+              # Query expired files
+              now = datetime.now(timezone.utc).isoformat()
+              response = table.query(
+                  IndexName='expire-index',
+                  KeyConditionExpression='#status = :status AND expire_date < :now',
+                  ExpressionAttributeNames={'#status': 'status'},
+                  ExpressionAttributeValues={
+                      ':status': 'active',
+                      ':now': now
+                  }
+              )
+
+              deleted_count = 0
+              for item in response.get('Items', []):
+                  file_id = item['file_id']
+                  s3_key = item.get('s3_key', '')
+
+                  # Delete from S3
+                  if s3_key:
+                      try:
+                          s3.delete_object(Bucket=bucket, Key=s3_key)
+                      except Exception as e:
+                          print(f'Error deleting S3 object {s3_key}: {e}')
+
+                  # Update status in DynamoDB
+                  table.update_item(
+                      Key={'file_id': file_id},
+                      UpdateExpression='SET #status = :expired',
+                      ExpressionAttributeNames={'#status': 'status'},
+                      ExpressionAttributeValues={':expired': 'expired'}
+                  )
+                  deleted_count += 1
+
+              return {
+                  'statusCode': 200,
+                  'body': f'Cleaned up {deleted_count} expired files'
+              }
+      Tags:
+        - Key: Project
+          Value: CloudDrop
+        - Key: Environment
+          Value: !Ref Environment
+
+  # EventBridge Rule for scheduled cleanup
+  CleanupScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'CloudDropCleanupSchedule-${Environment}'
+      Description: Daily cleanup of expired files
+      ScheduleExpression: 'rate(1 day)'
+      State: ENABLED
+      Targets:
+        - Id: CleanupLambdaTarget
+          Arn: !GetAtt CleanupLambda.Arn
+
+  # Permission for EventBridge to invoke Lambda
+  CleanupLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CleanupLambda
+      Action: 'lambda:InvokeFunction'
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CleanupScheduleRule.Arn
+
+  # CloudWatch Alarm for errors
+  ErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'CloudDrop-Errors-${Environment}'
+      AlarmDescription: Alarm when error rate exceeds threshold
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CleanupLambda
+      TreatMissingData: notBreaching
+
+Outputs:
+  FilesBucketName:
+    Description: S3 bucket for file storage
+    Value: !Ref FilesBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-FilesBucket'
+
+  FrontendBucketName:
+    Description: S3 bucket for frontend static files
+    Value: !Ref FrontendBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-FrontendBucket'
+
+  FrontendBucketWebsiteURL:
+    Description: Frontend S3 website URL
+    Value: !GetAtt FrontendBucket.WebsiteURL
+    Export:
+      Name: !Sub '${AWS::StackName}-FrontendWebsiteURL'
+
+  CloudFrontDomainName:
+    Description: CloudFront distribution domain name
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudFrontDomain'
+
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudFrontDistributionId'
+
+  DynamoDBTableName:
+    Description: DynamoDB table name
+    Value: !Ref FilesTable
+    Export:
+      Name: !Sub '${AWS::StackName}-DynamoDBTable'
+
+  CleanupLambdaArn:
+    Description: Cleanup Lambda function ARN
+    Value: !GetAtt CleanupLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CleanupLambda'
